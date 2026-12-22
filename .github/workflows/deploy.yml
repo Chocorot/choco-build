@@ -1,0 +1,101 @@
+# Called by the small workflow that ChocoHost puts into a repository. All logic is in choco_build.py.
+name: Deploy to ChocoHost
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: The app id, as shown on ChocoHost
+        type: string
+        required: true
+      site:
+        description: The address of the ChocoHost site
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Build and deploy
+    # Pull requests never deploy, whatever the calling workflow says. A deleted branch has nothing to build.
+    if: (github.event_name == 'push' && !github.event.deleted) || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read    # check out the repository
+      id-token: write   # prove to ChocoHost which repository this is
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Get the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: app
+          persist-credentials: false
+
+      # A reusable workflow does not bring its own repository along. `job.workflow_sha` is the commit of THIS file, so the
+      # script always has the version of the workflow, whether it was called as @v1, @main or by a commit.
+      - name: Get the build script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: choco-build
+          persist-credentials: false
+
+      - name: Ask ChocoHost what to build
+        id: begin
+        timeout-minutes: 5
+        env:
+          CHOCO_APP: ${{ inputs.app }}
+          CHOCO_SITE: ${{ inputs.site }}
+          CHOCO_REPO: ${{ github.workspace }}/app
+          CHOCO_STATE: ${{ runner.temp }}/chocohost
+        run: /usr/bin/python3 -I choco-build/choco_build.py begin
+
+      - name: Restore the cache
+        if: steps.begin.outputs.cache-key != ''
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/chocohost-cache
+          key: ${{ steps.begin.outputs.cache-key }}
+          restore-keys: ${{ steps.begin.outputs.cache-prefix }}
+
+      - name: Set up Node
+        id: node
+        if: steps.begin.outputs.node != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.begin.outputs.node }}
+          package-manager-cache: false
+
+      - name: Build
+        if: steps.begin.outputs.go == 'true'
+        timeout-minutes: 45
+        env:
+          CHOCO_STATE: ${{ runner.temp }}/chocohost
+          CHOCO_CACHE: ${{ runner.temp }}/chocohost-cache
+        # The build does not need GitHub's identity, so not even our own script gets it here.
+        run: exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL /usr/bin/python3 -I choco-build/choco_build.py build
+
+      - name: Upload and start
+        if: steps.begin.outputs.go == 'true'
+        timeout-minutes: 35
+        env:
+          CHOCO_SITE: ${{ inputs.site }}
+          CHOCO_STATE: ${{ runner.temp }}/chocohost
+        run: /usr/bin/python3 -I choco-build/choco_build.py deliver
+
+      # Also after a failure or a cancel: ChocoHost must not wait for a build that is gone.
+      - name: Report a failure
+        if: always() && steps.begin.outcome != 'skipped'
+        timeout-minutes: 3
+        env:
+          CHOCO_SITE: ${{ inputs.site }}
+          CHOCO_STATE: ${{ runner.temp }}/chocohost
+          CHOCO_JOB_STATUS: ${{ job.status }}
+          CHOCO_NODE_OUTCOME: ${{ steps.node.outcome }}
+        run: /usr/bin/python3 -I choco-build/choco_build.py close

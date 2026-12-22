@@ -1,0 +1,6 @@
+# actionlint 1.7.12 does not know these two yet. GitHub documents them:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+paths:
+  .github/workflows/deploy.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
