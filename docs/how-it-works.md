@@ -14,15 +14,23 @@
 
 | Step | What |
 |---|---|
-| begin | Asks the site what to build. Hides the build values in the log. Detects what is not set |
+| begin | Says what this builder understands (`features`, today `auto`), asks the site what to build. Hides the build values in the log. Detects what is not set |
 | cache, Node | `actions/cache` and `actions/setup-node`, only if needed |
 | build | Runs the build and packs ONE file: `tar.gz` of the output folder, or a gzipped image archive |
 | deliver | Uploads it, asks the site to start it, waits up to 5 minutes until it is live or failed |
 | close | Runs always. If a step failed or the run was cancelled, the site gets the reason and the last 64 KB of the log |
 
+| snap, picture | Only when the answer to `begin` says `picture` (a web app, not a preview) and the version is live: one picture of the app |
+
 - The steps share a private folder on the runner.
 - Every call to the site carries a new GitHub identity token (OIDC). It is never printed. Redirects are not followed.
 - Calls are tried again after a lost connection, 408, 425, 429 or 5xx. Any other "no" ends the run at once.
+
+## The picture
+
+- `snap` asks the live address for a page first (no page, no picture), then runs `google-chrome --headless=new`, which GitHub's Ubuntu runners have, and takes a WebP of a 1280x800 window scaled to 960x600, or 640x400 when that is over 200 KB.
+- `picture` posts it to `/api/deploy/<deployment>/picture` as `{"image": "<base64>"}`, with the same kind of token as every call.
+- About 30 seconds at most (20 for looking, 10 for sending), the step has a 1 minute limit and `continue-on-error`. No failure here turns the check red.
 
 ## Upload
 

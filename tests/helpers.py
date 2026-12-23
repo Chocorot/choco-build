@@ -58,7 +58,9 @@ class Job:
         """-> 'success' or 'failure', like the check on GitHub"""
         if self.step('begin') == 0 and 'go<<' in self.read('GITHUB_OUTPUT'):
             if self.step('build') == 0:
-                self.step('deliver')
+                if self.step('deliver') == 0 and 'picture<<' in self.read('GITHUB_OUTPUT') and self.status == 'success':
+                    self.step('snap', ACTIONS_ID_TOKEN_REQUEST_TOKEN='', ACTIONS_ID_TOKEN_REQUEST_URL='')
+                    self.step('picture')
         self.step('close', CHOCO_JOB_STATUS=self.status)
         return self.status
 

@@ -169,6 +169,55 @@ class PlanTest(Case):
         self.files({'package.json': {'scripts': ['build'], 'dependencies': 'vite', 'engines': 'node'}})
         self.plan()
 
+    # --- auto
+    def test_auto_decides(self):
+        def package(deps=None, scripts=None, dev=None):
+            return {'package.json': {'dependencies': deps or {}, 'devDependencies': dev or {}, 'scripts': scripts or {}}}
+        export = {'next.config.mjs': 'export default { output: "export" }'}
+        for label, files, run in (
+            ('plain html', {'index.html': 'hi'}, 'static'),
+            ('plain html in public', {'public/index.html': 'hi'}, 'static'),
+            ('html with a package.json', {'index.html': 'hi', 'index.js': 'x', **package()}, 'static'),
+            ('html with build tools only', {'index.html': 'hi', **package(dev={'tailwindcss': '4'}, scripts={'build': 'tailwindcss'})}, 'static'),
+            ('parcel', package(dev={'parcel': '2'}, scripts={'build': 'parcel build src/index.html', 'start': 'parcel src/index.html'}), 'static'),
+            ('empty', {}, 'server'),
+            ('python', {'requirements.txt': 'flask', 'index.html': 'x'}, 'server'),
+            ('procfile', {'Procfile': 'web: x', 'index.html': 'x'}, 'server'),
+            ('node server', package(scripts={'start': 'node server.js'}), 'server'),
+            ('express without a start script', {'index.html': 'x', **package({'express': '5'})}, 'server'),
+            ('bot', package({'discord.js': '14'}), 'server'),
+            ('vite', package(dev={'vite': '8'}, scripts={'build': 'vite build', 'start': 'vite'}), 'static'),
+            ('vite with its preview', package(dev={'vite': '8'}, scripts={'start': 'vite preview --host'}), 'static'),
+            ('vite and a server', package({'express': '5'}, {'start': 'NODE_ENV=production node server.js'}, {'vite': '8'}), 'server'),
+            ('react router', package(dev={'vite': '8'}, scripts={'start': 'react-router-serve ./build/server/index.js'}), 'server'),
+            ('start through another script', package(dev={'vite': '8'}, scripts={'start': 'npm run serve', 'serve': 'tsx server.ts'}), 'server'),
+            ('create react app', package({'react-scripts': '5'}, {'start': 'react-scripts start'}), 'static'),
+            ('next', package({'next': '16'}, {'start': 'next start'}), 'server'),
+            ('next export', {**export, **package({'next': '16'}, {'start': 'next start'})}, 'static'),
+            ('astro', package({'astro': '6'}, {'start': 'astro dev'}), 'static'),
+            ('astro with node', package({'astro': '6', '@astrojs/node': '10'}), 'server'),
+            ('astro on a server', {'astro.config.mjs': "export default { output: 'server' }", **package({'astro': '6'})}, 'server'),
+            ('sveltekit', package(dev={'@sveltejs/kit': '3', 'vite': '8'}), 'server'),
+            ('sveltekit static', package(dev={'@sveltejs/kit': '3', '@sveltejs/adapter-static': '3'}), 'static'),
+            ('dockerfile wins', {'Dockerfile': 'FROM x', 'index.html': 'x'}, 'docker'),
+        ):
+            with self.subTest(label):
+                self.files(files)
+                settings = cb.clean_settings({**NONE, 'run': 'auto'})
+                self.assertEqual(cb.detect_run(settings, self.repo)[0], run)
+                for file in files:
+                    os.remove(os.path.join(self.repo, file))
+
+    def test_auto_settings_and_workers(self):
+        self.files({'index.html': 'hi'})
+        self.assertEqual(self.plan('auto')['run'], 'static')
+        self.assertEqual(self.plan('auto', start='node x')['run'], 'server')
+        self.assertEqual(cb.make_plan(cb.clean_settings({**NONE, 'run': 'auto'}), self.repo, True)['run'], 'server')
+        self.files({'docker/Prod': 'FROM x'})
+        self.assertEqual(self.plan('auto', dockerfile='docker/Prod')['run'], 'docker')
+        self.refuses('"nope"', 'auto', dockerfile='nope')
+        self.assertIsNone(self.plan('static')['why'])
+
     # --- cache
     def test_cache_keys(self):
         self.files({'package.json': {'scripts': {'build': 'x'}, 'dependencies': {'a': '1'}}})

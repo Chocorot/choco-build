@@ -2,6 +2,28 @@
 
 A setting on ChocoHost always wins. An empty one is detected. Config files are only read, never run, so a value that is computed in them is not seen.
 
+## auto: how the type is found
+
+The first line that fits wins. Files are only read, never run. The run's log says which type was chosen and why.
+
+| What the repository has (in the root folder of the app) | Type |
+|---|---|
+| A `Dockerfile`, or the Dockerfile setting is set | Docker |
+| The app is a bot or worker | Server |
+| The start command setting is set / the output folder setting is set | Server / Static |
+| A `Procfile` | Server |
+| No `package.json`: a `requirements.txt`, `go.mod`, `composer.json` and so on | Server |
+| No `package.json`: an `index.html` at the top or in a usual output folder | Static |
+| Next.js | Static only with `output: "export"` |
+| Astro | Server with `@astrojs/node`, `output: "server"` or a start script that runs a program; else Static |
+| SvelteKit | Static only with `@sveltejs/adapter-static` |
+| Another framework of the table below | Static, unless the `start` script runs a program (`node`, `tsx`, `python`, `react-router-serve`, ...; not `vite`, `serve`, `react-scripts start`) |
+| Anything else with a `package.json` | Server when the `start` script runs a program or it uses a server library (Express, Fastify, Hono, discord.js, ...); Static when there is an `index.html` or Parcel / webpack; else Server |
+
+A wrong guess: set "How it runs" in the app settings.
+
+## What is detected
+
 | Setting | Detected from |
 |---|---|
 | Root folder | The top of the repository |

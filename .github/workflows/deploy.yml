@@ -89,6 +89,19 @@ jobs:
           CHOCO_STATE: ${{ runner.temp }}/chocohost
         run: /usr/bin/python3 -I choco-build/choco_build.py deliver
 
+      # One picture of a live web app for its page on ChocoHost. It can not fail the deploy and takes about 30 seconds at most.
+      # Chrome opens the app's own page, so the step that runs it does not get GitHub's identity.
+      - name: Take a picture of the app
+        if: steps.begin.outputs.picture == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          CHOCO_SITE: ${{ inputs.site }}
+          CHOCO_STATE: ${{ runner.temp }}/chocohost
+        run: |
+          env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL /usr/bin/python3 -I choco-build/choco_build.py snap
+          /usr/bin/python3 -I choco-build/choco_build.py picture
+
       # Also after a failure or a cancel: ChocoHost must not wait for a build that is gone.
       - name: Report a failure
         if: always() && steps.begin.outcome != 'skipped'

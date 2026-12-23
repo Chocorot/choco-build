@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Builds a repository on GitHub Actions and hands the result to a ChocoHost site.
 
-One file, Python standard library only. `.github/workflows/deploy.yml` runs it four times in one job:
+One file, Python standard library only. `.github/workflows/deploy.yml` runs these steps in one job:
 
     begin    ask the site what to build, find out what the settings leave open
     build    run the build and pack the result into one file
     deliver  upload that file in chunks, start it, wait until it is live or failed
     close    always runs: tell the site when a step before it failed or was cancelled
+    snap     after a live web app, if the site asks: one picture of its public address with the runner's Chrome
+    picture  send that picture to the site. Neither of these two can fail the deploy
 
 The steps share a folder (CHOCO_STATE). Everything else comes from the environment, never from shell text.
 """
+import base64
 import gzip
 import hashlib
 import http.client
@@ -20,10 +23,12 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -48,6 +53,10 @@ PASSING = (0, 408, 425, 429)      # and every 5xx: worth another try
 UPLOAD_TRIES = 8                # failures in a row without any new byte stored
 PAUSE = float(os.environ.get('CHOCO_PAUSE', '1'))   # tests set it to 0: every wait is a multiple of this
 POLL_EVERY, POLL_FOR = 5, 300
+FEATURES = ['auto']             # what this builder understands, said at `begin` so the site does not send an old one something new
+PICTURE_MAX = 200 * 1024
+PICTURE_SCALES = ('0.75', '0.5')    # of a 1280x800 window: 960x600, and 640x400 when that is too big
+PICTURE_SECONDS = 20            # for looking at the address and Chrome together; sending has its own 10
 USER_AGENT = 'choco-build/1'    # Cloudflare refuses Python's default one
 
 
@@ -192,6 +201,9 @@ def reason_of(status, value, what):
 
 class Site:
     """The site's deploy API. Each call proves who we are with a new GitHub OIDC token."""
+    timeout = 60
+    token_timeout = 30
+
     def __init__(self, address):
         self.address = check_address(address, 'The input "site"')
 
@@ -200,7 +212,7 @@ class Site:
         if not url or not key:
             raise BuildError('GitHub gave this job no identity. The workflow file in your repository needs "permissions: id-token: write".')
         url += ('&' if '?' in url else '?') + 'audience=' + urllib.parse.quote(self.address, safe='')
-        status, value = fetch('GET', url, headers={'Authorization': f'Bearer {key}'}, timeout=30)
+        status, value = fetch('GET', url, headers={'Authorization': f'Bearer {key}'}, timeout=self.token_timeout)
         token = value.get('value')
         return (200, token) if status == 200 and isinstance(token, str) and token else (status if status >= 400 else 0, None)
 
@@ -212,7 +224,7 @@ class Site:
             if token:
                 who = what
                 data = None if body is None else json.dumps(body).encode('utf-8')
-                status, value = fetch(method, self.address + path, data, {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'})
+                status, value = fetch(method, self.address + path, data, {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}, timeout=self.timeout)
                 if 200 <= status < 300:
                     return value
                 unsure = unsure or status == 0 or status >= 500
@@ -317,7 +329,7 @@ def clean_settings(build):
         if value is not None and (not isinstance(value, str) or '\0' in value):
             raise BuildError(f'The setting "{name}" is not a text')
         settings[name] = (value or '').strip() or None
-    if settings['run'] not in RUNS:
+    if settings['run'] != 'auto' and settings['run'] not in RUNS:
         raise BuildError(f"Unknown app type \"{settings['run']}\"")
     return settings
 
@@ -452,12 +464,89 @@ def plan_docker(settings, repo, root):
         raise BuildError(f'There is no "{name}" in the root folder of the app')
     return {'context': root, 'file': file, 'node': None}
 
-def make_plan(settings, repo):
+# --- "auto": deciding how it runs -----------------------------------------------------------------------------------
+NOT_NODE = (            # files that say "a program", whatever else is there
+    'Procfile', 'requirements.txt', 'pyproject.toml', 'Pipfile', 'main.py', 'app.py', 'go.mod', 'Cargo.toml', 'Gemfile', 'composer.json',
+    'index.php', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'deno.json', 'deno.jsonc', 'mix.exs',
+)
+SERVER_PACKAGES = ('express', 'fastify', 'koa', 'hono', '@hono/node-server', '@nestjs/core', '@hapi/hapi', 'discord.js', 'socket.io')
+BUNDLERS = ('parcel', 'webpack-cli')
+RUNNERS = ('node', 'nodemon', 'tsx', 'ts-node', 'deno', 'pm2', 'pm2-runtime', 'python', 'python3', 'uvicorn', 'gunicorn', 'remix-serve', 'react-router-serve')
+SERVE_COMMANDS = {'next': ('start',), 'nest': ('start',), 'nuxt': ('start', 'preview')}
+
+def starts_server(scripts, name='start', depth=0):
+    """Does this script run a program of the app? A dev server or a tool that only hands out files does not count."""
+    for part in re.split(r'&&|\|\||;', scripts.get(name, '')):
+        words = part.split()
+        while words and (words[0] in ('cross-env', 'exec', '--', 'dotenv') or re.match(r'[A-Za-z_][A-Za-z0-9_]*=', words[0])):
+            words.pop(0)
+        if not words:
+            continue
+        first, rest = words[0], words[1:]
+        if first in RUNNERS or (rest and rest[0] in SERVE_COMMANDS.get(first, ())):
+            return True
+        if first in ('npm', 'pnpm', 'yarn', 'bun') and rest:
+            script = rest[1] if rest[0] == 'run' and len(rest) > 1 else rest[0]
+            if script in scripts:
+                if depth < 3 and starts_server(scripts, script, depth + 1):
+                    return True
+            elif first == 'bun' and re.search(r'\.[cm]?[jt]sx?$', script):
+                return True
+    return False
+
+def detect_run(settings, root, worker=False):
+    """-> (static, server or docker, why). Files are only read, never run."""
+    there = lambda *parts: os.path.isfile(os.path.join(root, *parts))
+    if settings['dockerfile'] or there('Dockerfile'):
+        return 'docker', f"there is a {settings['dockerfile'] or 'Dockerfile'}"
+    if worker:
+        return 'server', 'a bot or worker is a program'
+    if settings['start']:
+        return 'server', 'a start command is set'
+    if settings['outputDir']:
+        return 'static', 'an output folder is set'
+    package = read_package(root)
+    if there('Procfile'):
+        return 'server', 'there is a Procfile'
+    if package is None:
+        other = next((name for name in NOT_NODE if there(name)), None)
+        if other:
+            return 'server', f'there is a {other}'
+        if any(there(folder, 'index.html') for folder in ('.', *USUAL_OUTPUTS)):
+            return 'static', 'plain HTML'
+        return 'server', 'no index.html found'
+    row, needs = find_framework(package), table(package, 'dependencies', 'devDependencies')
+    server = starts_server(table(package, 'scripts'))
+    if row:
+        name = row['name']
+        if name == 'Next.js':
+            # "next start" is in every new project, also in exported ones: only the export says it.
+            static = config_value(root, row, 'output') == 'export'
+        elif name == 'Astro':
+            static = not server and '@astrojs/node' not in needs and config_value(root, row, 'output') not in ('server', 'hybrid')
+        elif name == 'SvelteKit':
+            static = '@sveltejs/adapter-static' in needs
+        else:
+            static = not server
+        return ('static' if static else 'server'), f"{name}, {'only files' if static else 'it needs a server'}"
+    if server:
+        return 'server', 'the start script runs a program'
+    library = next((name for name in SERVER_PACKAGES if name in table(package, 'dependencies')), None)
+    if library:
+        return 'server', f'it uses {library}'
+    if there('index.html') or any(name in needs for name in BUNDLERS):
+        return 'static', 'only files, no server program'
+    return 'server', 'no static site found'
+
+def make_plan(settings, repo, worker=False):
     repo = os.path.realpath(repo)
     root = inside(repo, (settings['rootDir'] or '.').lstrip('/') or '.', 'The root folder')
     if not os.path.isdir(root):
         raise BuildError(f"The root folder \"{settings['rootDir']}\" does not exist in this commit")
-    return {'run': settings['run'], 'repo': repo, 'root': root, **RUNS[settings['run']]['plan'](settings, repo, root)}
+    run, why = settings['run'], None
+    if run == 'auto':
+        run, why = detect_run(settings, root, worker)
+    return {'run': run, 'why': why, 'repo': repo, 'root': root, **RUNS[run]['plan'](settings, repo, root)}
 
 def cache_keys(plan, app, commit):
     """Where the build may keep things between runs. See docs/how-it-works.md for why never with build values."""
@@ -857,7 +946,7 @@ def step_begin(state, site):
     app = os.environ.get('CHOCO_APP', '')
     if not re.fullmatch(r'[a-z0-9]{12}', app):
         raise BuildError('The input "app" is not an app id')
-    answer = site.call('POST', '/api/deploy/begin', {'app': app}, 'Starting the deployment')
+    answer = site.call('POST', '/api/deploy/begin', {'app': app, 'features': FEATURES}, 'Starting the deployment')
     if answer.get('skip'):
         reason = answer.get('reason') if isinstance(answer.get('reason'), str) else 'this branch is not deployed'
         annotate('notice', f'Nothing to deploy: {reason}')
@@ -871,12 +960,13 @@ def step_begin(state, site):
     env = clean_env(answer.get('env') or {})
     for word in mask_words(env.values()):
         say(f'::add-mask::{_escape(word)}')
-    plan = make_plan(clean_settings(answer.get('build')), os.environ['CHOCO_REPO'])
+    plan = make_plan(clean_settings(answer.get('build')), os.environ['CHOCO_REPO'], answer.get('kind') == 'worker')
     key, prefix = ('', '') if env else cache_keys(plan, app, os.environ.get('GITHUB_SHA', 'none'))
-    state.write('job.json', {**job, 'plan': plan, 'cache': bool(key)})
+    picture = answer.get('picture') is True
+    state.write('job.json', {**job, 'plan': plan, 'cache': bool(key), 'picture': picture})
     state.write('env.json', env)
-    set_outputs({'go': 'true', 'node': plan['node'] or '', 'cache-key': key, 'cache-prefix': prefix})
-    say(f"Deployment {deployment}, type {plan['run']}")
+    set_outputs({'go': 'true', 'node': plan['node'] or '', 'cache-key': key, 'cache-prefix': prefix, 'picture': 'true' if picture else ''})
+    say(f"Deployment {deployment}, type {plan['run']}" + (f" (found out: {plan['why']})" if plan['why'] else ''))
     for name in ('framework', 'node', 'install', 'build', 'start'):
         if plan.get(name):
             say(f'  {name}: {plan[name]}')
@@ -917,6 +1007,7 @@ def step_deliver(state, site):
                 raise
         address, now = web_address(answer.get('url')), answer.get('state')
         if now == 'live':
+            state.write('job.json', {**job, 'finished': True, 'live': address})
             say(f'Live: {address}' if address else 'Live')
             annotate('notice', f'Live at {address}' if address else 'The new version is live')
             summary('### Live\n\n' + (f'<{address}>' if address else 'The new version runs.'))
@@ -947,7 +1038,96 @@ def step_close(state, site):
     site.call('POST', f"/api/deploy/{job['deployment']}/finish", {'ok': False, 'error': reason[:2000], 'log': state.log_tail()}, 'Reporting the failure')
     state.write('job.json', {**job, 'finished': True})
 
-STEPS = {'begin': step_begin, 'build': step_build, 'deliver': step_deliver, 'close': step_close}
+# --- the picture of a live web app ---------------------------------------------------------------------------------
+def image_kind(data):
+    if data[:3] == b'\xff\xd8\xff':
+        return 'jpeg'
+    return 'webp' if data[:4] == b'RIFF' and data[8:12] == b'WEBP' else None
+
+def answers(url, timeout):
+    """Only a page that works is worth a picture. A redirect counts: Chrome follows it."""
+    try:
+        with _opener.open(urllib.request.Request(url, headers={'User-Agent': USER_AGENT}), timeout=timeout) as answer:
+            return answer.status < 400
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code < 400
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError):
+        return False
+
+def find_chrome():
+    return os.environ.get('CHOCO_CHROME') or next(filter(None, map(shutil.which, ('google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'))), None)
+
+def screenshot(chrome, url, scale, folder, seconds):
+    """-> the bytes of a webp, or None. The page is somebody's own code, so Chrome gets an empty environment (no token, no
+    value), its own empty profile, and keeps its sandbox."""
+    target = os.path.join(folder, f'{scale}.webp')
+    env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': folder, 'TMPDIR': folder, 'LANG': 'C.UTF-8'}
+    argv = [chrome, '--headless=new', f'--user-data-dir={os.path.join(folder, "profile")}', '--no-first-run', '--no-default-browser-check',
+            '--disable-extensions', '--disable-background-networking', '--disable-sync', '--mute-audio', '--hide-scrollbars',
+            '--window-size=1280,800', f'--force-device-scale-factor={scale}', f'--timeout={int(seconds * 500)}', f'--screenshot={target}', url]
+    process = subprocess.Popen(argv, cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        # Chrome may write the picture and only not leave: a file that stopped growing is done.
+        end, size = time.monotonic() + seconds, 0
+        while process.poll() is None and time.monotonic() < end:
+            time.sleep(0.3)
+            now = os.path.getsize(target) if os.path.exists(target) else 0
+            if now and now == size:
+                break
+            size = now
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)      # with every process it started
+        except OSError:
+            pass
+        process.wait()
+    try:
+        with open(target, 'rb') as f:
+            return f.read(8 * 1024 * 1024)
+    except OSError:
+        return None
+
+def step_snap(state, _site):
+    job = state.read('job.json') or {}
+    url, chrome = job.get('live'), find_chrome()
+    if not job.get('picture') or not url:
+        return
+    end = time.monotonic() + PICTURE_SECONDS
+    if not chrome:
+        say('No picture: there is no Chrome on this runner')
+        return
+    if not answers(url, 5):
+        say('No picture: the address did not answer with a page')
+        return
+    with tempfile.TemporaryDirectory(prefix='choco-picture-', ignore_cleanup_errors=True) as folder:
+        for scale in PICTURE_SCALES:
+            left = end - time.monotonic()
+            if left < 2:
+                break
+            data = screenshot(chrome, url, scale, folder, min(left, 12))
+            if data is None or image_kind(data) is None:
+                break
+            if len(data) <= PICTURE_MAX:
+                with open(state.path('picture'), 'wb') as f:
+                    f.write(data)
+                say(f'Took a picture of the page ({len(data) // 1024} KB)')
+                return
+    say('No picture: Chrome gave none that could be used')
+
+def step_picture(state, site):
+    job = state.read('job.json') or {}
+    if not os.path.isfile(state.path('picture')):
+        return
+    with open(state.path('picture'), 'rb') as f:
+        data = f.read()
+    os.remove(state.path('picture'))
+    site.timeout = site.token_timeout = 5
+    site.call('POST', f"/api/deploy/{job['deployment']}/picture", {'image': base64.b64encode(data).decode('ascii')}, 'Sending the picture', tries=1)
+    say('ChocoHost has the picture')
+
+STEPS = {'begin': step_begin, 'build': step_build, 'deliver': step_deliver, 'close': step_close, 'snap': step_snap, 'picture': step_picture}
+EXTRAS = ('snap', 'picture')        # the app is live: nothing here may turn the check red
 
 def main(argv):
     if len(argv) != 2 or argv[1] not in STEPS:
@@ -955,9 +1135,14 @@ def main(argv):
         return 2
     state = State(os.environ['CHOCO_STATE'])
     try:
-        STEPS[argv[1]](state, Site(os.environ.get('CHOCO_SITE', '')) if argv[1] != 'build' else None)
+        STEPS[argv[1]](state, Site(os.environ.get('CHOCO_SITE', '')) if argv[1] not in ('build', 'snap') else None)
         return 0
-    except BuildError as e:
+    except Exception as e:
+        if argv[1] in EXTRAS:
+            say(f'No picture: {e if isinstance(e, BuildError) else type(e).__name__}')
+            return 0
+        if not isinstance(e, BuildError):
+            raise
         annotate('error', e)
         if argv[1] != 'close':
             summary(f'### Not deployed\n\n{_plain(e)}')

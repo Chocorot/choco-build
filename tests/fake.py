@@ -22,6 +22,9 @@ class Fake:
         self.health = options.get('health', 'live')     # what the version becomes after `finish`
         self.faults = dict(options.get('faults', {}))   # name -> how many times
         self.tokens, self.used, self.calls, self.finished, self.puts = 0, set(), [], [], []
+        self.url = options.get('url', 'https://shop.example.test')
+        self.extra = options.get('extra', {})           # more fields in the answer to `begin`
+        self.asked, self.pictures = None, []
         self.wanted, self.part, self.release, self.state, self.error, self.tickets = None, b'', None, 'building', None, 0
         self.lock = threading.Lock()
         fake = self
@@ -85,6 +88,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return self.reply(503, {})
             fake.tokens += 1
             return self.reply(200, {'value': f'oidc-token-{fake.tokens}'})
+        if url.path == '/page':         # the live app itself, open to everybody
+            return self.reply(200, None, b'<h1>hello</h1>')
         if not self.allowed():
             return None
         fake.calls.append(('GET', url.path))
@@ -93,7 +98,7 @@ class _Handler(BaseHTTPRequestHandler):
         if fake.finished and fake.state == 'starting' and not fake.fault('slow_start'):
             fake.state = fake.health
             fake.error = 'The app did not answer on port 3000' if fake.health == 'failed' else None
-        return self.reply(200, {'state': fake.state, 'url': 'https://shop.example.test', 'error': fake.error})
+        return self.reply(200, {'state': fake.state, 'url': fake.url, 'error': fake.error})
 
     def do_POST(self):
         fake = self.fake
@@ -104,10 +109,16 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == '/api/deploy/begin':
             if fake.fault('begin_down'):
                 return self.reply(500, {})
-            if body != {'app': APP}:
+            fake.asked = body
+            if body.get('app') != APP:
                 return self.reply(404, {})
-            return self.reply(200, {'skip': True, 'reason': fake.skip} if fake.skip else fake.answer)
+            return self.reply(200, {'skip': True, 'reason': fake.skip} if fake.skip else {**fake.answer, **fake.extra})
         base = f"/api/deploy/{fake.answer['deployment']}"
+        if self.path == base + '/picture':
+            if fake.fault('picture_refused'):
+                return self.reply(400, {'ok': False, 'error': 'Not a picture'})
+            fake.pictures.append(body)
+            return self.reply(200, {'ok': True})
         if self.path == base + '/upload':
             fake.wanted, fake.state, fake.tickets = body, 'uploading', fake.tickets + 1
             return self.reply(200, {'url': fake.address, 'ticket': f'ticket-{fake.tickets}', 'chunkBytes': fake.chunk})

@@ -1,7 +1,9 @@
 """The whole script against a small fake site and node: each step is a real process, as on GitHub."""
+import base64
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,10 +18,10 @@ MEGABYTE = 1024 * 1024
 
 
 class DeployTest(Case):
-    def start(self, build=None, env=None, app=None, extra=None, **options):
+    def start(self, build=None, env=None, app=None, env_extra=None, **options):
         self.fake = Fake(build, env, **options)
         self.addCleanup(self.fake.close)
-        return Job(self, self.fake, **({'app': app} if app else {}), extra=extra)
+        return Job(self, self.fake, **({'app': app} if app else {}), extra=env_extra)
 
     def site(self, size=0):
         self.files({'index.html': '<h1>hello</h1>'})
@@ -48,6 +50,63 @@ class DeployTest(Case):
         if reported:
             self.assertEqual([body['ok'] for body in self.fake.finished], [False])
             self.assertIn(reason, self.fake.finished[0]['error'])
+
+    # --- the picture of a live web app
+    def with_picture(self, chrome_script, size=0, **options):
+        """A fake Chrome that writes what `chrome_script` says into the --screenshot file; the site's address is the fake server itself."""
+        self.site()
+        chrome = os.path.join(self.temp, 'chrome')
+        with open(chrome, 'w', encoding='utf-8') as f:
+            f.write(f'#!{sys.executable}\nimport os, sys, time\n'
+                    "target = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--screenshot='))\n"
+                    "scale = next(a.split('=', 1)[1] for a in sys.argv if a.startswith('--force-device-scale-factor='))\n"
+                    f"open({os.path.join(self.temp, 'seen')!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n' + ' '.join(sorted(os.environ)) + '\\n')\n"
+                    + chrome_script + '\n')
+        os.chmod(chrome, 0o755)
+        job = self.start(env_extra={'CHOCO_CHROME': chrome}, **options)
+        self.fake.url = self.fake.address + '/page'
+        return job
+
+    def seen(self):
+        with open(os.path.join(self.temp, 'seen'), encoding='utf-8') as f:
+            return f.read()
+
+    WEBP = "open(target, 'wb').write(b'RIFF0000WEBP' + b'x' * (300 * 1024 if scale == '0.75' else 100))"
+
+    def test_a_picture_of_the_live_app(self):
+        job = self.with_picture(self.WEBP, extra={'picture': True})
+        self.assertEqual(job.run(), 'success', job.output)
+        self.assertEqual(len(self.fake.pictures), 1)
+        data = base64.b64decode(self.fake.pictures[0]['image'])
+        self.assertEqual((data[:4], len(data)), (b'RIFF', 112))       # too big at first, smaller the second time
+        seen = self.seen()
+        for secret in ('ACTIONS_', 'CHOCO_', 'GITHUB_'):
+            self.assertNotIn(secret, seen)
+        self.assertNotIn('--no-sandbox', seen)
+        self.assertEqual(self.fake.asked['features'], ['auto'])
+
+    def test_no_picture_when_the_site_does_not_ask(self):
+        job = self.with_picture(self.WEBP)
+        self.assertEqual(job.run(), 'success', job.output)
+        self.assertEqual(self.fake.pictures, [])
+        self.assertFalse(os.path.exists(os.path.join(self.temp, 'seen')))
+
+    def test_a_picture_never_fails_the_deploy(self):
+        for script, options in (
+            ('sys.exit(1)', {}),
+            ("open(target, 'wb').write(b'not a picture')", {}),
+            ("open(target, 'wb').write(b'RIFF0000WEBP' + b'x' * (300 * 1024))", {}),
+            (self.WEBP, {'faults': {'picture_refused': 1}}),
+        ):
+            with self.subTest(script):
+                job = self.with_picture(script, extra={'picture': True}, **options)
+                self.assertEqual(job.run(), 'success', job.output)
+                self.assertEqual(self.fake.pictures, [])
+                self.assertEqual([body['ok'] for body in self.fake.finished], [True])
+                self.assertNotIn('::error', job.output)
+                shutil.rmtree(job.state)
+                for name in job.files.values():
+                    os.remove(name)
 
     # --- the good way
     def test_static_goes_live(self):
@@ -210,7 +269,7 @@ class DeployTest(Case):
         job.run()
         self.assert_failed(job, 'Is this repository still connected', reported=False)
         self.assertEqual(self.fake.finished, [])
-        job = self.start(extra={'ACTIONS_ID_TOKEN_REQUEST_TOKEN': ''})
+        job = self.start(env_extra={'ACTIONS_ID_TOKEN_REQUEST_TOKEN': ''})
         job.env['CHOCO_STATE'] += '2'
         job.run()
         self.assert_failed(job, 'id-token: write', reported=False)

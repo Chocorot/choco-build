@@ -12,6 +12,9 @@ git push origin v1.2.0
 git push --force origin v1
 ```
 
+- A new value the site may send (like `auto`) needs the builder released **before** the site: move `v1`, then roll out ChocoHost. The builder
+  says what it understands in `begin` (`features`), and the site refuses to deploy with a message when a needed one is missing.
+  A "Re-run" on GitHub uses the builder of the first run.
 - Back to the version before: move `v1` to the older tag in the same way.
 - A change that breaks existing workflow files (another input, another permission) gets `v2`. `v1` stays.
 - Protect the tags with a ruleset (Settings > Rules > Rulesets), so that only maintainers can move `v*`.

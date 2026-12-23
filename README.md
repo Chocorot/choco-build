@@ -33,11 +33,18 @@ reason when it does not. The address is in the summary of the run. A branch that
 
 ## Three types of apps
 
+Nobody has to choose: with "How it runs" on `auto` (the normal setting) the builder looks at your repository and takes the first that fits:
+a Dockerfile = Docker, only files after the build = Static, else Server. A bot or worker is never static. The rules:
+[docs/settings.md](docs/settings.md#auto-how-the-type-is-found). The other values force a type.
+
 | Type | For | What happens |
 |---|---|---|
 | Static | Vite, Next.js export, Astro, SvelteKit static, Create React App, plain HTML | install, build, and the output folder is sent |
 | Server | Next.js, Express, Python, bots | [Railpack](https://railpack.com) finds out how to build and start it, and makes the image |
 | Docker | A repository with a Dockerfile | Your Dockerfile is built for `linux/amd64` |
+
+After a web app went live, the run opens its public address once in the runner's Chrome and sends ChocoHost a small picture of it for
+the app's page. If that does not work, nothing else changes: the deploy stays green. There is no picture for bots and previews.
 
 Everything is detected, and everything can be set in the app settings on ChocoHost: root folder, install, build and start command,
 output folder, Node version, Dockerfile. How the detection works: [docs/settings.md](docs/settings.md).

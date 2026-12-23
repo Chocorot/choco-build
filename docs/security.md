@@ -23,6 +23,12 @@ In a Dockerfile, this keeps a value out of the image:
 RUN --mount=type=secret,id=NPM_TOKEN,env=NPM_TOKEN npm ci
 ```
 
+## The picture of the app
+
+- Chrome opens the app's own page, which is untrusted. It gets an empty environment (no token, no value), a new profile, and keeps its sandbox. The workflow takes GitHub's identity variables away from the step that runs it.
+- The same courtesy and no wall: the build ran on this machine before.
+- The picture shows whatever the public page shows. It is not logged.
+
 ## What a build can do
 
 - The build is your code and the packages it uses. It runs on a fresh machine of GitHub that is thrown away.
